@@ -77,10 +77,10 @@ export async function POST(request: NextRequest) {
     const items: SaleItem[] = [];
     for (const orderedItem of pendingOrder.items) {
       const product = products.find((p) => p.barcode === orderedItem.barcode);
-      if (!product || orderedItem.quantity > product.quantity || product.price !== orderedItem.price) {
-        return NextResponse.json({ error: "Payment received, but stock or price needs manual reconciliation. Contact MyShop support with payment ID " + paymentId + "." }, { status: 409 });
+      if (!product || orderedItem.quantity > product.quantity) {
+        return NextResponse.json({ error: "Payment received, but stock needs manual reconciliation. Contact MyShop support with payment ID " + paymentId + "." }, { status: 409 });
       }
-      items.push({ barcode: product.barcode, name: product.name, price: product.price, quantity: orderedItem.quantity, lineTotal: Number((product.price * orderedItem.quantity).toFixed(2)) });
+      items.push({ barcode: product.barcode, name: orderedItem.name, price: orderedItem.price, quantity: orderedItem.quantity, lineTotal: Number((orderedItem.price * orderedItem.quantity).toFixed(2)) });
     }
     const total = Number(items.reduce((sum, item) => sum + item.lineTotal, 0).toFixed(2));
     if (Math.round(total * 100) !== payment.amount) {
