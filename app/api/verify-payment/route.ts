@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { readProducts } from "@/lib/products";
 import { readSales, writeSales, type SaleItem } from "@/lib/sales";
-import { put } from "@vercel/blob";
+import { get, put } from "@vercel/blob";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -40,41 +40,47 @@ export async function POST(request: NextRequest) {
     if (existing) return NextResponse.json({ success: true, saleId: existing.id, alreadyRecorded: true });
 
     const auth = "Basic " + Buffer.from(process.env.RAZORPAY_KEY_ID + ":" + secret).toString("base64");
-    const paymentResponse = await fetch("https://api.razorpay.com/v1/payments/" + encodeURIComponent(paymentId), {
-      headers: { Authorization: auth }, cache: "no-store"
-    });
-    const payment = await paymentResponse.json();
-    if (!paymentResponse.ok || payment.order_id !== orderId || !["captured", "authorized"].includes(payment.status)) {
+    const paymentUrl = "https://api.razorpay.com/v1/payments/" + encodeURIComponent(paymentId);
+    let paymentResponse = await fetch(paymentUrl, { headers: { Authorization: auth }, cache: "no-store" });
+    let payment = await paymentResponse.json();
+    if (!paymentResponse.ok || payment.order_id !== orderId) {
       return NextResponse.json({ error: "We could not confirm the payment with Razorpay. Contact support before retrying." }, { status: 409 });
     }
+    if (payment.status === "authorized") {
+      const captureResponse = await fetch(paymentUrl + "/capture", {
+        method: "POST", headers: { Authorization: auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ amount: payment.amount, currency: payment.currency }), cache: "no-store"
+      });
+      if (!captureResponse.ok) return NextResponse.json({ error: "Payment is authorized but could not be captured automatically. Please contact MyShop support with payment ID " + paymentId + "." }, { status: 409 });
+      paymentResponse = await fetch(paymentUrl, { headers: { Authorization: auth }, cache: "no-store" });
+      payment = await paymentResponse.json();
+    }
+    if (!paymentResponse.ok || payment.status !== "captured") {
+      return NextResponse.json({ error: "Payment is not captured yet. Please contact MyShop support with payment ID " + paymentId + "." }, { status: 409 });
+    }
 
-    const products = await readProducts();
-    const requested = new Map<string, number>();
-    const notes = payment.notes || {};
+    const orderBlob = await get("myshop/online-orders/" + orderId + ".json", { access: "private" });
+    if (!orderBlob || orderBlob.statusCode !== 200) return NextResponse.json({ error: "Order details could not be found. Contact MyShop support with payment ID " + paymentId + "." }, { status: 409 });
+    const pendingOrder = JSON.parse(await new Response(orderBlob.stream).text()) as { orderId: string; total: number; items: SaleItem[] };
+    if (pendingOrder.orderId !== orderId || !Array.isArray(pendingOrder.items) || !Number.isFinite(pendingOrder.total)) {
+      return NextResponse.json({ error: "Stored order details are invalid. Contact MyShop support with payment ID " + paymentId + "." }, { status: 409 });
+    }
     const orderResponse = await fetch("https://api.razorpay.com/v1/orders/" + encodeURIComponent(orderId), {
       headers: { Authorization: auth }, cache: "no-store"
     });
     const order = await orderResponse.json();
-    if (!orderResponse.ok || !Number.isInteger(order.amount) || order.amount !== payment.amount || order.currency !== "INR") {
+    if (!orderResponse.ok || !Number.isInteger(order.amount) || order.amount !== payment.amount || order.amount !== Math.round(pendingOrder.total * 100) || order.currency !== "INR") {
       return NextResponse.json({ error: "The payment amount could not be verified." }, { status: 409 });
     }
 
-    const rawItems = Array.isArray(body.items) ? body.items : [];
-    for (const entry of rawItems) {
-      const barcode = typeof entry?.barcode === "string" ? entry.barcode.trim() : "";
-      const quantity = Number(entry?.quantity);
-      if (!barcode || !Number.isInteger(quantity) || quantity < 1 || quantity > 100) {
-        return NextResponse.json({ error: "Order item details are invalid." }, { status: 400 });
-      }
-      requested.set(barcode, (requested.get(barcode) ?? 0) + quantity);
-    }
+    const products = await readProducts();
     const items: SaleItem[] = [];
-    for (const [barcode, quantity] of requested) {
-      const product = products.find((p) => p.barcode === barcode);
-      if (!product || quantity > product.quantity) {
-        return NextResponse.json({ error: "Payment received, but stock needs manual reconciliation. Please contact MyShop support with payment ID " + paymentId + "." }, { status: 409 });
+    for (const orderedItem of pendingOrder.items) {
+      const product = products.find((p) => p.barcode === orderedItem.barcode);
+      if (!product || orderedItem.quantity > product.quantity || product.price !== orderedItem.price) {
+        return NextResponse.json({ error: "Payment received, but stock or price needs manual reconciliation. Contact MyShop support with payment ID " + paymentId + "." }, { status: 409 });
       }
-      items.push({ barcode, name: product.name, price: product.price, quantity, lineTotal: Number((product.price * quantity).toFixed(2)) });
+      items.push({ barcode: product.barcode, name: product.name, price: product.price, quantity: orderedItem.quantity, lineTotal: Number((product.price * orderedItem.quantity).toFixed(2)) });
     }
     const total = Number(items.reduce((sum, item) => sum + item.lineTotal, 0).toFixed(2));
     if (Math.round(total * 100) !== payment.amount) {
