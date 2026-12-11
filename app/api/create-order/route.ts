@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { readProducts } from "@/lib/products";
+import { put } from "@vercel/blob";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -55,6 +56,7 @@ export async function POST(request: NextRequest) {
       console.error("Razorpay order error", order);
       return NextResponse.json({ error: "Unable to start payment. Please try again." }, { status: 502 });
     }
+    await put("myshop/online-orders/" + order.id + ".json", JSON.stringify({ orderId: order.id, items, total, createdAt: new Date().toISOString() }), { access: "private", allowOverwrite: false, contentType: "application/json" });
     return NextResponse.json({
       orderId: order.id, amount: order.amount, currency: order.currency,
       keyId: auth.id, items, total
